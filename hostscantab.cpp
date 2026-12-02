@@ -33,6 +33,7 @@
 #include <QRadioButton>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
+#include <QSettings>
 #include <QSpinBox>
 #include <QStyle>
 #include <QTcpServer>
@@ -1030,14 +1031,25 @@ void HostScanTab::finishScan(const QString &error)
     updateImportButton();
 
     for (auto it = m_redfish.constBegin(); it != m_redfish.constEnd(); ++it) setRowBmc(it.key());
-    // Ask the BMCs with a saved login for their own names
-    if (m_findBmcs && !m_stopRequested && error.isEmpty()) {
-        QList<quint32> withLogin;
-        for (auto it = m_redfish.constBegin(); it != m_redfish.constEnd(); ++it) {
-            if (BmcPower::savedCredentials(formatIPv4(it.key())).isValid()) withLogin << it.key();
-        }
-        if (!withLogin.isEmpty()) readBmcNames(withLogin, false);
+    // Ask the BMCs for their own names: with their saved logins, and once
+    // for a login for those without one
+    if (m_findBmcs && !m_stopRequested && error.isEmpty() && !m_redfish.isEmpty()) {
+        QList<quint32> bmcs = m_redfish.keys();
+        std::sort(bmcs.begin(), bmcs.end());
+        readBmcNames(bmcs, asksLoginAfterScan() ? AskAfterScan : NoPrompt);
     }
+}
+
+bool HostScanTab::asksLoginAfterScan()
+{
+    return QSettings().value("hostScan/askBmcLoginAfterScan", true).toBool();
+}
+
+void HostScanTab::setAsksLoginAfterScan(bool ask)
+{
+    QSettings settings;
+    if (ask) settings.remove("hostScan/askBmcLoginAfterScan");
+    else settings.setValue("hostScan/askBmcLoginAfterScan", false);
 }
 
 QString HostScanTab::displayName(quint32 address) const
@@ -1046,8 +1058,9 @@ QString HostScanTab::displayName(quint32 address) const
     return own.isEmpty() ? m_names.value(address) : own;
 }
 
-void HostScanTab::readBmcNames(const QList<quint32> &addresses, bool askLogin)
+void HostScanTab::readBmcNames(const QList<quint32> &addresses, LoginPrompt prompt)
 {
+    const bool askLogin = prompt != NoPrompt;
     if (m_scanning || m_nameReader || addresses.isEmpty()) return;
     const SSHConnection *via = scannedThrough();
     if (!m_scanFromKey.isEmpty() && !via) {
@@ -1064,10 +1077,21 @@ void HostScanTab::readBmcNames(const QList<quint32> &addresses, bool askLogin)
         if (saved.isValid()) logins.append({formatIPv4(address), saved});
         else missing << address;
     }
+    // A username to start from: the one saved for another BMC found
+    QString usualUser;
+    for (auto it = m_redfish.constBegin(); it != m_redfish.constEnd() && usualUser.isEmpty(); ++it) {
+        usualUser = BmcPower::savedCredentials(formatIPv4(it.key())).username;
+    }
     bool remember = true;
     if (!missing.isEmpty() && askLogin) {
         QString intro;
-        if (missing.size() == 1) {
+        if (prompt == AskAfterScan) {
+            intro = missing.size() == 1
+                ? QString("The scan found a BMC with no saved login, <b>%1</b>. Log in to read the name "
+                          "it reports?").arg(formatIPv4(missing.first()))
+                : QString("The scan found <b>%1 BMCs</b> with no saved login. Log in to read the names "
+                          "they report? The same login is tried on each.").arg(missing.size());
+        } else if (missing.size() == 1) {
             QString name = m_names.value(missing.first());
             intro = QString("Log in to the BMC <b>%1</b> to read the name it reports.")
                         .arg((name.isEmpty() ? formatIPv4(missing.first())
@@ -1078,19 +1102,31 @@ void HostScanTab::readBmcNames(const QList<quint32> &addresses, bool askLogin)
                             "read the names they report. The same login is tried on each.").arg(missing.size());
         }
         BmcPower::Credentials credentials;
-        if (BmcPower::askLogin(this, intro, QString(), &credentials, &remember,
-                               missing.size() > 1 ? QString("Remember for each of these BMCs that accepts it")
-                                                  : QString("Remember for this BMC if it accepts it"))) {
+        bool dontAsk = false;
+        bool ok = BmcPower::askLogin(this, intro, usualUser, &credentials, &remember,
+                                     missing.size() > 1 ? QString("Remember for each of these BMCs that accepts it")
+                                                        : QString("Remember for this BMC if it accepts it"),
+                                     prompt == AskAfterScan ? &dontAsk : nullptr,
+                                     "Don't ask after scans (right-click a BMC to log in)");
+        if (prompt == AskAfterScan && dontAsk) setAsksLoginAfterScan(false);
+        if (ok) {
             for (quint32 address : missing) {
                 // Saved only once the BMC accepts it (see below)
                 logins.append({formatIPv4(address), credentials});
             }
             missing.clear();
-        } else if (logins.isEmpty()) {
-            return;
         }
     }
-    if (logins.isEmpty()) return;
+    // BMCs left without a login: say how to read their names
+    QString skipped;
+    if (!missing.isEmpty()) {
+        skipped = QString(" %1 BMC(s) without a saved login were not asked: right-click > 🏷 Read name%2 "
+                          "from BMC to log in.").arg(missing.size()).arg(missing.size() > 1 ? "s" : "");
+    }
+    if (logins.isEmpty()) {
+        if (!skipped.isEmpty() && prompt != AskSelected) showStatus(m_statusLabel->text() + "\n" + skipped.trimmed());
+        return;
+    }
 
     QSet<QString> newLogins;
     for (const BmcNames::Login &login : logins) {
@@ -1108,11 +1144,11 @@ void HostScanTab::readBmcNames(const QList<quint32> &addresses, bool askLogin)
     for (const BmcNames::Login &login : logins) credentialsFor.insert(login.host, login.credentials);
 
     // After a scan, its summary stays in front of the names part
-    QString scanSummary = askLogin ? QString() : m_statusLabel->text();
+    QString scanSummary = prompt == AskSelected ? QString() : m_statusLabel->text();
     showStatus(QString("Asking %1 BMC(s) for their own names through %2...").arg(logins.size()).arg(m_scanFromName));
     m_nameReader = new BmcNames::Reader(via ? *via : SSHConnection(), via != nullptr, logins, this);
     connect(m_nameReader, &BmcNames::Reader::finished, this,
-            [this, newLogins, remember, credentialsFor, scanSummary](const QHash<QString, BmcNames::Names> &names, const QString &error) {
+            [this, newLogins, remember, credentialsFor, scanSummary, skipped](const QHash<QString, BmcNames::Names> &names, const QString &error) {
         if (m_nameReader) m_nameReader->deleteLater();
         int named = 0, refused = 0, unnamed = 0, failed = 0;
         QList<quint32> addresses = m_namesReading.values();
@@ -1141,7 +1177,7 @@ void HostScanTab::readBmcNames(const QList<quint32> &addresses, bool askLogin)
         if (unnamed) summary += QString(", no hostname set on %1").arg(unnamed);
         if (refused) summary += QString(", login refused by %1").arg(refused);
         if (failed) summary += QString(", no answer from %1").arg(failed);
-        summary += ". Hover a name to see where it came from.";
+        summary += ". Hover a name to see where it came from." + skipped;
         showStatus(scanSummary.isEmpty() ? summary : scanSummary + "\n" + summary, false);
     });
     m_nameReader->start();
@@ -1281,8 +1317,14 @@ void HostScanTab::showResultsMenu(const QPoint &pos)
         if (!(clicked && !many && m_web.contains(address))) menu.addSeparator();
         QAction *read = menu.addAction(bmcs.size() > 1 ? QString("🏷 Read names from %1 BMCs").arg(bmcs.size())
                                                        : QString("🏷 Read name from BMC"),
-                                       this, [this, bmcs]() { readBmcNames(bmcs, true); });
+                                       this, [this, bmcs]() { readBmcNames(bmcs, AskSelected); });
         read->setEnabled(!m_scanning && !m_nameReader && (m_scanFromKey.isEmpty() || scannedThrough()));
+        QAction *ask = menu.addAction("Ask for a BMC login after scans");
+        ask->setCheckable(true);
+        ask->setChecked(asksLoginAfterScan());
+        ask->setToolTip("At the end of a Find BMCs scan, ask once for a login for the BMCs that have "
+                        "none saved, to read their names");
+        connect(ask, &QAction::toggled, this, [](bool on) { setAsksLoginAfterScan(on); });
     }
     menu.exec(m_results->viewport()->mapToGlobal(pos));
 }
