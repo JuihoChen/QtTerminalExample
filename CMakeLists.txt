@@ -39,6 +39,7 @@ add_executable(QtTerminalExample
     tunnelsdialog.cpp
     proxybrowser.cpp
     bmcpower.cpp
+    bmcnames.cpp
     hostscantab.cpp
     enhanced_qtermwidget.cpp
     AboutDialog.cpp
