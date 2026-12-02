@@ -324,7 +324,8 @@ bool confirm(QWidget *parent, Action action, const QString &host, const QString 
 } // namespace
 
 bool askLogin(QWidget *parent, const QString &introHtml, const QString &username,
-              Credentials *credentials, bool *remember, const QString &rememberText)
+              Credentials *credentials, bool *remember, const QString &rememberText,
+              bool *dontAsk, const QString &dontAskText)
 {
     QDialog dialog(parent);
     dialog.setWindowTitle("BMC Login");
@@ -351,6 +352,12 @@ bool askLogin(QWidget *parent, const QString &introHtml, const QString &username
                                 "like saved SSH passwords. Forget it from the BMC actions menu.");
         layout->addWidget(rememberBox);
     }
+    QCheckBox *dontAskBox = nullptr;
+    if (dontAsk) {
+        dontAskBox = new QCheckBox(dontAskText, &dialog);
+        dontAskBox->setChecked(*dontAsk);
+        layout->addWidget(dontAskBox);
+    }
 
     QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     QPushButton *ok = buttons->button(QDialogButtonBox::Ok);
@@ -363,7 +370,10 @@ bool askLogin(QWidget *parent, const QString &introHtml, const QString &username
     update();
     (user->text().isEmpty() ? user : password)->setFocus();
 
-    if (InWindowDialog::exec(&dialog) != QDialog::Accepted) return false;
+    if (dontAskBox) buttons->button(QDialogButtonBox::Cancel)->setText("Not now");
+    bool accepted = InWindowDialog::exec(&dialog) == QDialog::Accepted;
+    if (dontAskBox) *dontAsk = dontAskBox->isChecked();
+    if (!accepted) return false;
     credentials->username = user->text().trimmed();
     credentials->password = password->text();
     if (remember) *remember = rememberBox->isChecked();

@@ -115,8 +115,13 @@ private:
     // The name to show for a host: the BMC's own when it gave one, else DNS
     QString displayName(quint32 address) const;
     // Asks the BMCs at addresses for their hostnames, with their saved
-    // logins; askLogin asks once for a login for those without one
-    void readBmcNames(const QList<quint32> &addresses, bool askLogin);
+    // logins. AskSelected asks once for a login for those without one (or
+    // whose login was refused); AskAfterScan does the same at the end of a
+    // scan, unless that was turned off with "Don't ask after scans".
+    enum LoginPrompt { NoPrompt, AskSelected, AskAfterScan };
+    void readBmcNames(const QList<quint32> &addresses, LoginPrompt prompt);
+    static bool asksLoginAfterScan();
+    static void setAsksLoginAfterScan(bool ask);
     void updateForwardButton();
     void showStatus(const QString &text, bool isError = false);
     void setScanning(bool scanning);
