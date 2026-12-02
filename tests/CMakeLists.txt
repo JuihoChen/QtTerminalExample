@@ -8,6 +8,7 @@ find_package(Qt5 COMPONENTS Test REQUIRED)
 add_library(qtterminal_testable STATIC
     ../hostscantab.cpp
     ../bmcpower.cpp
+    ../bmcnames.cpp
     ../proxybrowser.cpp
     ../sftpworker.cpp
     ../remotefilemodel.cpp
@@ -34,6 +35,7 @@ add_qt_test(tst_filebrowser)
 add_qt_test(tst_portcombobox)
 add_qt_test(tst_proxybrowser)
 add_qt_test(tst_bmcpower)
+add_qt_test(tst_bmcnames)
 
 # Starts the real app on the offscreen platform with an empty config folder
 # and checks it is still running a few seconds later (no crash at startup)

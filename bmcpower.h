@@ -43,6 +43,12 @@ QString ipmitoolCommand(Action action);
 Credentials savedCredentials(const QString &host);
 void saveCredentials(const QString &host, const Credentials &credentials);
 void forgetCredentials(const QString &host);
+// The BMC login dialog: introHtml first, then username and password, and a
+// "Remember for this BMC" box when remember is given (its value is the
+// box's start state and, after Continue, its choice). False on Cancel.
+bool askLogin(QWidget *parent, const QString &introHtml, const QString &username,
+              Credentials *credentials, bool *remember = nullptr,
+              const QString &rememberText = QString());
 
 // "Don't ask again for this BMC" on the "Really ...?" question, per BMC
 bool skipsConfirmation(const QString &host);

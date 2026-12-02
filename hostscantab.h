@@ -8,6 +8,7 @@
 #include <QSet>
 #include <QStringList>
 
+#include "bmcnames.h"
 #include "sshconnection.h"
 
 QT_BEGIN_NAMESPACE
@@ -111,6 +112,11 @@ private:
     static void copyToClipboard(const QString &text);
     void setRowSsh(QTreeWidgetItem *row, PortState state);
     void setRowBmc(quint32 address);
+    // The name to show for a host: the BMC's own when it gave one, else DNS
+    QString displayName(quint32 address) const;
+    // Asks the BMCs at addresses for their hostnames, with their saved
+    // logins; askLogin asks once for a login for those without one
+    void readBmcNames(const QList<quint32> &addresses, bool askLogin);
     void updateForwardButton();
     void showStatus(const QString &text, bool isError = false);
     void setScanning(bool scanning);
@@ -172,6 +178,10 @@ private:
     QHash<quint32, QString> m_redfish;  // Answered Redfish: vendor and product
     QHash<quint32, QString> m_names;  // From /etc/hosts or DNS on the scanning host
     QHash<quint32, QString> m_power;  // BMC power state from the last power command
+    QHash<quint32, BmcNames::Names> m_bmcNames;  // What the BMC itself said (Redfish, logged in)
+    QHash<quint32, QString> m_bmcNameUser;       // The BMC login that read them
+    QSet<quint32> m_namesReading;                // Being asked now
+    QPointer<BmcNames::Reader> m_nameReader;
 };
 
 #endif // HOSTSCANTAB_H

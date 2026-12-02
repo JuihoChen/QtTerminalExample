@@ -259,46 +259,10 @@ bool askCredentials(QWidget *parent, const QString &host, const QString &name, C
 {
     Credentials saved = savedCredentials(host);
     if (!saved.isValid()) saved.username = lastUser;
-    QDialog dialog(parent);
-    dialog.setWindowTitle("BMC Login");
-    dialog.setMinimumWidth(420);
-    QVBoxLayout *layout = new QVBoxLayout(&dialog);
-    QLabel *intro = new QLabel(QString("Log in to the BMC <b>%1</b>. This is the BMC's own account "
-                                       "(Redfish / IPMI), not an SSH login.")
-                                   .arg(describeBmc(host, name).toHtmlEscaped()), &dialog);
-    intro->setWordWrap(true);
-    layout->addWidget(intro);
-
-    QFormLayout *form = new QFormLayout();
-    QLineEdit *user = new QLineEdit(saved.username, &dialog);
-    user->setPlaceholderText("e.g. admin");
-    QLineEdit *password = new QLineEdit(&dialog);
-    password->setEchoMode(QLineEdit::Password);
-    form->addRow("Username:", user);
-    form->addRow("Password:", password);
-    layout->addLayout(form);
-
-    QCheckBox *remember = new QCheckBox("Remember for this BMC", &dialog);
-    remember->setChecked(true);
-    remember->setToolTip("Saved in this app's settings for this BMC address only, in plain text "
-                         "like saved SSH passwords. Forget it from the same menu.");
-    layout->addWidget(remember);
-
-    QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    QPushButton *ok = buttons->button(QDialogButtonBox::Ok);
-    ok->setText("Continue");
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    layout->addWidget(buttons);
-    auto update = [=]() { ok->setEnabled(!user->text().trimmed().isEmpty()); };
-    QObject::connect(user, &QLineEdit::textChanged, &dialog, update);
-    update();
-    (user->text().isEmpty() ? user : password)->setFocus();
-
-    if (InWindowDialog::exec(&dialog) != QDialog::Accepted) return false;
-    credentials->username = user->text().trimmed();
-    credentials->password = password->text();
-    if (remember->isChecked()) saveCredentials(host, *credentials);
+    QString intro = QString("Log in to the BMC <b>%1</b>.").arg(describeBmc(host, name).toHtmlEscaped());
+    bool remember = true;
+    if (!askLogin(parent, intro, saved.username, credentials, &remember)) return false;
+    if (remember) saveCredentials(host, *credentials);
     return true;
 }
 
@@ -358,6 +322,53 @@ bool confirm(QWidget *parent, Action action, const QString &host, const QString 
 }
 
 } // namespace
+
+bool askLogin(QWidget *parent, const QString &introHtml, const QString &username,
+              Credentials *credentials, bool *remember, const QString &rememberText)
+{
+    QDialog dialog(parent);
+    dialog.setWindowTitle("BMC Login");
+    dialog.setMinimumWidth(420);
+    QVBoxLayout *layout = new QVBoxLayout(&dialog);
+    QLabel *intro = new QLabel(introHtml + " This is the BMC's own account (Redfish / IPMI), "
+                               "not an SSH login.", &dialog);
+    intro->setWordWrap(true);
+    layout->addWidget(intro);
+
+    QFormLayout *form = new QFormLayout();
+    QLineEdit *user = new QLineEdit(username, &dialog);
+    user->setPlaceholderText("e.g. admin");
+    QLineEdit *password = new QLineEdit(&dialog);
+    password->setEchoMode(QLineEdit::Password);
+    form->addRow("Username:", user);
+    form->addRow("Password:", password);
+    layout->addLayout(form);
+
+    QCheckBox *rememberBox = new QCheckBox(rememberText.isEmpty() ? QStringLiteral("Remember for this BMC") : rememberText, &dialog);
+    if (remember) {
+        rememberBox->setChecked(*remember);
+        rememberBox->setToolTip("Saved in this app's settings for this BMC address only, in plain text "
+                                "like saved SSH passwords. Forget it from the BMC actions menu.");
+        layout->addWidget(rememberBox);
+    }
+
+    QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    QPushButton *ok = buttons->button(QDialogButtonBox::Ok);
+    ok->setText("Continue");
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    auto update = [=]() { ok->setEnabled(!user->text().trimmed().isEmpty()); };
+    QObject::connect(user, &QLineEdit::textChanged, &dialog, update);
+    update();
+    (user->text().isEmpty() ? user : password)->setFocus();
+
+    if (InWindowDialog::exec(&dialog) != QDialog::Accepted) return false;
+    credentials->username = user->text().trimmed();
+    credentials->password = password->text();
+    if (remember) *remember = rememberBox->isChecked();
+    return true;
+}
 
 bool skipsConfirmation(const QString &host)
 {

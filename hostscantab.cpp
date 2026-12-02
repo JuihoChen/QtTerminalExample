@@ -34,6 +34,7 @@
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
 #include <QSpinBox>
+#include <QStyle>
 #include <QTcpServer>
 #include "portcombobox.h"
 #include <QThread>
@@ -47,7 +48,7 @@ namespace {
 const quint32 kMaxAddresses = 4096;  // A /20; larger ranges take too long
 const int kParallelProbes = 64;
 
-enum Column { IpColumn, MacColumn, SshColumn, NameColumn, BmcColumn };
+enum Column { IpColumn, MacColumn, SshColumn, NameColumn, BmcColumn, ServerColumn };
 
 // Whether this PC can listen on the port, as ssh -L would (on loopback)
 bool canBindLocally(int port)
@@ -162,7 +163,7 @@ HostScanTab::HostScanTab(const QList<SSHConnection> &connections, const QStringL
 
     // Results
     m_results = new QTreeWidget(this);
-    m_results->setHeaderLabels(QStringList() << "IP address" << "MAC address" << "SSH open" << "Name" << "BMC");
+    m_results->setHeaderLabels(QStringList() << "IP address" << "MAC address" << "SSH open" << "Name" << "BMC" << "Server (from BMC)");
     m_results->setRootIsDecorated(false);
     m_results->setSortingEnabled(true);
     m_results->sortByColumn(IpColumn, Qt::AscendingOrder);
@@ -171,9 +172,16 @@ HostScanTab::HostScanTab(const QList<SSHConnection> &connections, const QStringL
     m_results->header()->setSectionResizeMode(MacColumn, QHeaderView::ResizeToContents);
     m_results->setColumnWidth(IpColumn, 160);
     m_results->setColumnWidth(SshColumn, 150);
-    m_results->setColumnWidth(NameColumn, 150);
+    m_results->setColumnWidth(NameColumn, 200);
+    m_results->setColumnWidth(BmcColumn, 190);
     m_results->setColumnHidden(NameColumn, true);
     m_results->setColumnHidden(BmcColumn, true);
+    m_results->setColumnHidden(ServerColumn, true);
+    m_results->headerItem()->setToolTip(NameColumn, "The host's name: from DNS on the scanning host, or "
+                                        "for a BMC, the name it reports itself once logged in "
+                                        "(hover a name for where it came from)");
+    m_results->headerItem()->setToolTip(ServerColumn, "The hostname each BMC reports for the server it "
+                                        "manages, read with its saved BMC login");
     connect(m_results, &QTreeWidget::itemChanged, this, &HostScanTab::updateImportButton);
     // Right-click or Ctrl+C copies addresses out of the list
     m_results->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -597,10 +605,15 @@ void HostScanTab::startScan()
     m_redfish.clear();
     m_power.clear();
     m_names.clear();
+    m_bmcNames.clear();
+    m_bmcNameUser.clear();
+    m_namesReading.clear();
+    delete m_nameReader;
     m_noCurl = false;
     m_findBmcs = m_bmcCheck->isChecked();
     m_results->setColumnHidden(NameColumn, !m_findBmcs);
     m_results->setColumnHidden(BmcColumn, !m_findBmcs);
+    m_results->setColumnHidden(ServerColumn, true);  // Shown once a BMC reports a server name
     m_stopRequested = false;
     m_progress->setRange(0, int(end - start + 1));
     m_progress->setValue(0);
@@ -842,7 +855,69 @@ void HostScanTab::setRowBmc(quint32 address)
 {
     QTreeWidgetItem *row = rowFor(address);
     QSignalBlocker blocker(m_results);
-    row->setText(NameColumn, m_names.value(address));
+    {
+        // Name: DNS on the scanning host, checked against what the BMC says
+        // about itself when it was asked. Never a guess.
+        const QString dns = m_names.value(address);
+        const QString dnsSource = QString("DNS (or /etc/hosts) on %1").arg(m_scanFromName);
+        const bool asked = m_bmcNames.contains(address);
+        const BmcNames::Names names = m_bmcNames.value(address);
+        const QString own = names.ownName();
+        const QString login = m_bmcNameUser.value(address);
+        QString text = dns, tip;
+        QIcon icon;
+        QColor color = palette().color(QPalette::Text);
+        if (!own.isEmpty()) {
+            QString said = QString("The BMC itself reports the name %1").arg(own);
+            if (!names.fqdn.isEmpty() && names.fqdn != own) said += QString(" (FQDN %1)").arg(names.fqdn);
+            said += QString(", read over Redfish logged in as %1.").arg(login);
+            if (dns.isEmpty()) {
+                text = own;
+                tip = said + "\n" + dnsSource + " has no name for this address.";
+            } else if (BmcNames::sameHost(dns, own) || BmcNames::sameHost(dns, names.fqdn)) {
+                tip = QString("%1 says %2, and the BMC itself agrees.\n%3").arg(dnsSource, dns, said);
+            } else {
+                text = own;
+                icon = style()->standardIcon(QStyle::SP_MessageBoxWarning);
+                color = QColor("#b36b00");
+                tip = QString("Names disagree: check before acting on this host.\n%1\nBut %2 says %3.")
+                          .arg(said, dnsSource, dns);
+            }
+        } else if (m_redfish.contains(address)) {
+            QString why;
+            if (m_namesReading.contains(address)) {
+                why = "Asking the BMC for its own name...";
+            } else if (asked && names.answered) {
+                why = names.defaultName ? QString("The BMC reports only the default name localhost, so it is not shown.")
+                                        : QString("The BMC has no hostname set (asked over Redfish as %1).").arg(login);
+            } else if (asked) {
+                why = QString("The BMC gave no name: %1.").arg(names.error);
+                if (names.authFailed) why += "\nRight-click > 🏷 Read name from BMC to log in again.";
+            } else if (!BmcPower::savedCredentials(formatIPv4(address)).isValid()) {
+                why = "No saved BMC login, so the BMC wasn't asked for its own name.\n"
+                      "Right-click > 🏷 Read name from BMC to log in and ask it.";
+            } else if (!m_scanning) {
+                why = "Right-click > 🏷 Read name from BMC to ask it for its own name.";
+            }
+            tip = dns.isEmpty() ? QString("%1 has no name for this address.").arg(dnsSource)
+                                : QString("From %1.").arg(dnsSource);
+            if (!why.isEmpty()) tip += "\n" + why;
+        } else if (!dns.isEmpty()) {
+            tip = QString("From %1.").arg(dnsSource);
+        }
+        row->setText(NameColumn, text);
+        row->setIcon(NameColumn, icon);
+        row->setForeground(NameColumn, color);
+        row->setToolTip(NameColumn, tip);
+
+        QString server = names.systemNames.join(", ");
+        row->setText(ServerColumn, server);
+        row->setToolTip(ServerColumn, server.isEmpty() ? QString() : QString(
+            "The hostname this BMC reports for the server it manages (Redfish ComputerSystem HostName, "
+            "read logged in as %1). The server's OS or firmware gives it to the BMC, so it is as "
+            "current as the server's last report.").arg(login));
+        if (!server.isEmpty()) m_results->setColumnHidden(ServerColumn, false);
+    }
     QString bmc, tip;
     QColor color("#888888");
     if (m_redfish.contains(address)) {
@@ -953,6 +1028,123 @@ void HostScanTab::finishScan(const QString &error)
     showStatus(summary, !error.isEmpty());
     if (!m_stopRequested && error.isEmpty()) m_progress->setValue(m_progress->maximum());
     updateImportButton();
+
+    for (auto it = m_redfish.constBegin(); it != m_redfish.constEnd(); ++it) setRowBmc(it.key());
+    // Ask the BMCs with a saved login for their own names
+    if (m_findBmcs && !m_stopRequested && error.isEmpty()) {
+        QList<quint32> withLogin;
+        for (auto it = m_redfish.constBegin(); it != m_redfish.constEnd(); ++it) {
+            if (BmcPower::savedCredentials(formatIPv4(it.key())).isValid()) withLogin << it.key();
+        }
+        if (!withLogin.isEmpty()) readBmcNames(withLogin, false);
+    }
+}
+
+QString HostScanTab::displayName(quint32 address) const
+{
+    QString own = m_bmcNames.value(address).ownName();
+    return own.isEmpty() ? m_names.value(address) : own;
+}
+
+void HostScanTab::readBmcNames(const QList<quint32> &addresses, bool askLogin)
+{
+    if (m_scanning || m_nameReader || addresses.isEmpty()) return;
+    const SSHConnection *via = scannedThrough();
+    if (!m_scanFromKey.isEmpty() && !via) {
+        showStatus("The connection this scan ran through is no longer saved, so the BMCs can't be reached.", true);
+        return;
+    }
+
+    QList<BmcNames::Login> logins;
+    QList<quint32> missing;
+    for (quint32 address : addresses) {
+        BmcPower::Credentials saved = BmcPower::savedCredentials(formatIPv4(address));
+        // Asked again: a login the BMC refused last time is asked for anew
+        if (askLogin && m_bmcNames.value(address).authFailed) saved = BmcPower::Credentials();
+        if (saved.isValid()) logins.append({formatIPv4(address), saved});
+        else missing << address;
+    }
+    bool remember = true;
+    if (!missing.isEmpty() && askLogin) {
+        QString intro;
+        if (missing.size() == 1) {
+            QString name = m_names.value(missing.first());
+            intro = QString("Log in to the BMC <b>%1</b> to read the name it reports.")
+                        .arg((name.isEmpty() ? formatIPv4(missing.first())
+                                             : QString("%1 (%2)").arg(name, formatIPv4(missing.first())))
+                                 .toHtmlEscaped());
+        } else {
+            intro = QString("Log in to the <b>%1 BMCs</b> selected that have no working saved login, to "
+                            "read the names they report. The same login is tried on each.").arg(missing.size());
+        }
+        BmcPower::Credentials credentials;
+        if (BmcPower::askLogin(this, intro, QString(), &credentials, &remember,
+                               missing.size() > 1 ? QString("Remember for each of these BMCs that accepts it")
+                                                  : QString("Remember for this BMC if it accepts it"))) {
+            for (quint32 address : missing) {
+                // Saved only once the BMC accepts it (see below)
+                logins.append({formatIPv4(address), credentials});
+            }
+            missing.clear();
+        } else if (logins.isEmpty()) {
+            return;
+        }
+    }
+    if (logins.isEmpty()) return;
+
+    QSet<QString> newLogins;
+    for (const BmcNames::Login &login : logins) {
+        quint32 address = 0;
+        parseIPv4(login.host, &address);
+        m_namesReading.insert(address);
+        m_bmcNameUser.insert(address, login.credentials.username);
+        BmcPower::Credentials saved = BmcPower::savedCredentials(login.host);
+        if (saved.username != login.credentials.username || saved.password != login.credentials.password) {
+            newLogins.insert(login.host);
+        }
+        setRowBmc(address);
+    }
+    QHash<QString, BmcPower::Credentials> credentialsFor;
+    for (const BmcNames::Login &login : logins) credentialsFor.insert(login.host, login.credentials);
+
+    // After a scan, its summary stays in front of the names part
+    QString scanSummary = askLogin ? QString() : m_statusLabel->text();
+    showStatus(QString("Asking %1 BMC(s) for their own names through %2...").arg(logins.size()).arg(m_scanFromName));
+    m_nameReader = new BmcNames::Reader(via ? *via : SSHConnection(), via != nullptr, logins, this);
+    connect(m_nameReader, &BmcNames::Reader::finished, this,
+            [this, newLogins, remember, credentialsFor, scanSummary](const QHash<QString, BmcNames::Names> &names, const QString &error) {
+        if (m_nameReader) m_nameReader->deleteLater();
+        int named = 0, refused = 0, unnamed = 0, failed = 0;
+        QList<quint32> addresses = m_namesReading.values();
+        m_namesReading.clear();
+        for (quint32 address : addresses) {
+            QString host = formatIPv4(address);
+            if (error.isEmpty()) {
+                BmcNames::Names n = names.value(host);
+                m_bmcNames.insert(address, n);
+                if (!n.ownName().isEmpty()) ++named;
+                else if (n.answered) ++unnamed;
+                else if (n.authFailed) ++refused;
+                else ++failed;
+                // A login typed for this lookup is kept only once the BMC took it
+                if (remember && newLogins.contains(host) && n.answered) {
+                    BmcPower::saveCredentials(host, credentialsFor.value(host));
+                }
+            }
+            if (m_rows.contains(address)) setRowBmc(address);
+        }
+        if (!error.isEmpty()) {
+            showStatus(scanSummary.isEmpty() ? error : scanSummary + "\n" + error, true);
+            return;
+        }
+        QString summary = QString("Names reported by the BMCs themselves: %1").arg(named);
+        if (unnamed) summary += QString(", no hostname set on %1").arg(unnamed);
+        if (refused) summary += QString(", login refused by %1").arg(refused);
+        if (failed) summary += QString(", no answer from %1").arg(failed);
+        summary += ". Hover a name to see where it came from.";
+        showStatus(scanSummary.isEmpty() ? summary : scanSummary + "\n" + summary, false);
+    });
+    m_nameReader->start();
 }
 
 void HostScanTab::setScanning(bool scanning)
@@ -1072,12 +1264,25 @@ void HostScanTab::showResultsMenu(const QPoint &pos)
             };
             SSHConnection viaCopy = via ? *via : SSHConnection();
             bool throughVia = via != nullptr;
-            QString host = formatIPv4(address), name = m_names.value(address);
+            QString host = formatIPv4(address), name = displayName(address);
             hooks.openConsole = [self, viaCopy, throughVia, host, name]() {
                 if (self) emit self->openBmcConsole(viaCopy, throughVia, host, name);
             };
             BmcPower::addActions(power, this, viaCopy, throughVia, host, name, hooks);
         }
+    }
+    // Ask the selected BMCs for the names they report themselves
+    QList<quint32> bmcs;
+    for (QTreeWidgetItem *row : rows) {
+        quint32 a = row->data(IpColumn, Qt::UserRole).toUInt();
+        if (m_redfish.contains(a)) bmcs << a;
+    }
+    if (!bmcs.isEmpty()) {
+        if (!(clicked && !many && m_web.contains(address))) menu.addSeparator();
+        QAction *read = menu.addAction(bmcs.size() > 1 ? QString("🏷 Read names from %1 BMCs").arg(bmcs.size())
+                                                       : QString("🏷 Read name from BMC"),
+                                       this, [this, bmcs]() { readBmcNames(bmcs, true); });
+        read->setEnabled(!m_scanning && !m_nameReader && (m_scanFromKey.isEmpty() || scannedThrough()));
     }
     menu.exec(m_results->viewport()->mapToGlobal(pos));
 }
@@ -1215,7 +1420,7 @@ void HostScanTab::forwardBmcs()
         QTreeWidgetItem *item = new QTreeWidgetItem(list);
         item->setText(0, formatIPv4(address));
         item->setData(0, Qt::UserRole, address);
-        item->setText(1, m_names.value(address));
+        item->setText(1, displayName(address));
         bool isBmc = m_redfish.contains(address);
         item->setText(2, isBmc ? m_redfish.value(address) : QStringLiteral("Web only, not Redfish"));
         if (forwarded.contains(address)) {
@@ -1338,7 +1543,7 @@ void HostScanTab::forwardBmcs()
             t.listenPort = ports[i];
             t.targetHost = formatIPv4(chosen[i]);
             t.targetPort = 443;
-            t.name = m_names.value(chosen[i]);
+            t.name = displayName(chosen[i]);
             if (t.name.isEmpty()) t.name = "BMC " + t.targetHost;
             added << t;
         }
@@ -1352,7 +1557,7 @@ void HostScanTab::forwardBmcs()
         int port = socks ? socks->listenPort : socksPort->value();
         QList<quint32> chosen = copyableAddresses();
         for (int i = chosen.size() - 1; i >= 0; --i)
-            ProxyBrowser::remember(port, "https://" + formatIPv4(chosen[i]) + "/", m_names.value(chosen[i]));
+            ProxyBrowser::remember(port, "https://" + formatIPv4(chosen[i]) + "/", displayName(chosen[i]));
     }
     if (!perBmc->isChecked() && !socks) {
         SSHTunnel t;
