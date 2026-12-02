@@ -39,6 +39,7 @@
 #include <QTcpServer>
 #include "portcombobox.h"
 #include <QThread>
+#include <QTimer>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
@@ -884,6 +885,15 @@ void HostScanTab::setRowBmc(quint32 address)
                 tip = QString("Names disagree: check before acting on this host.\n%1\nBut %2 says %3.")
                           .arg(said, dnsSource, dns);
             }
+            // A name several BMCs give (often the factory default) identifies none of them
+            int repeats = nameRepeats(address);
+            if (repeats > 1) {
+                icon = style()->standardIcon(QStyle::SP_MessageBoxWarning);
+                color = QColor("#b36b00");
+                tip = QString("Not unique: %1 BMCs found report the name %2, probably a factory default, so it "
+                              "doesn't tell this node apart. Go by the IP address.\n%3")
+                          .arg(repeats).arg(own, tip);
+            }
         } else if (m_redfish.contains(address)) {
             QString why;
             if (m_namesReading.contains(address)) {
@@ -912,11 +922,20 @@ void HostScanTab::setRowBmc(quint32 address)
         row->setToolTip(NameColumn, tip);
 
         QString server = names.systemNames.join(", ");
-        row->setText(ServerColumn, server);
-        row->setToolTip(ServerColumn, server.isEmpty() ? QString() : QString(
+        QString serverTip = server.isEmpty() ? QString() : QString(
             "The hostname this BMC reports for the server it manages (Redfish ComputerSystem HostName, "
             "read logged in as %1). The server's OS or firmware gives it to the BMC, so it is as "
-            "current as the server's last report.").arg(login));
+            "current as the server's last report.").arg(login);
+        int serverRepeats = 0;
+        for (const QString &name : names.systemNames) serverRepeats = qMax(serverRepeats, serverNameRepeats(name));
+        row->setText(ServerColumn, server);
+        row->setIcon(ServerColumn, serverRepeats > 1 ? style()->standardIcon(QStyle::SP_MessageBoxWarning) : QIcon());
+        row->setForeground(ServerColumn, serverRepeats > 1 ? QColor("#b36b00") : palette().color(QPalette::Text));
+        if (serverRepeats > 1) {
+            serverTip = QString("Not unique: %1 BMCs found report this server name, so it doesn't tell the "
+                                "nodes apart.\n").arg(serverRepeats) + serverTip;
+        }
+        row->setToolTip(ServerColumn, serverTip);
         if (!server.isEmpty()) m_results->setColumnHidden(ServerColumn, false);
     }
     QString bmc, tip;
@@ -1036,6 +1055,7 @@ void HostScanTab::finishScan(const QString &error)
     if (m_findBmcs && !m_stopRequested && error.isEmpty() && !m_redfish.isEmpty()) {
         QList<quint32> bmcs = m_redfish.keys();
         std::sort(bmcs.begin(), bmcs.end());
+        m_scanSummary = m_statusLabel->text();
         readBmcNames(bmcs, asksLoginAfterScan() ? AskAfterScan : NoPrompt);
     }
 }
@@ -1061,6 +1081,7 @@ QString HostScanTab::displayName(quint32 address) const
 void HostScanTab::readBmcNames(const QList<quint32> &addresses, LoginPrompt prompt)
 {
     const bool askLogin = prompt != NoPrompt;
+    const bool afterScan = prompt == AskAfterScan || prompt == AskRefusedAfterScan;
     if (m_scanning || m_nameReader || addresses.isEmpty()) return;
     const SSHConnection *via = scannedThrough();
     if (!m_scanFromKey.isEmpty() && !via) {
@@ -1077,110 +1098,172 @@ void HostScanTab::readBmcNames(const QList<quint32> &addresses, LoginPrompt prom
         if (saved.isValid()) logins.append({formatIPv4(address), saved});
         else missing << address;
     }
-    // A username to start from: the one saved for another BMC found
-    QString usualUser;
-    for (auto it = m_redfish.constBegin(); it != m_redfish.constEnd() && usualUser.isEmpty(); ++it) {
-        usualUser = BmcPower::savedCredentials(formatIPv4(it.key())).username;
-    }
-    bool remember = true;
+
+    // One login per kind of BMC (the vendor and product it reports, as in
+    // the BMC column): a rack mixes BMCs with different accounts, so each
+    // login is only tried on BMCs of its own kind
+    QSet<QString> rememberHosts;  // Typed logins to save once the BMC accepts them
+    QStringList skippedKinds;
     if (!missing.isEmpty() && askLogin) {
-        QString intro;
-        if (prompt == AskAfterScan) {
-            intro = missing.size() == 1
-                ? QString("The scan found a BMC with no saved login, <b>%1</b>. Log in to read the name "
-                          "it reports?").arg(formatIPv4(missing.first()))
-                : QString("The scan found <b>%1 BMCs</b> with no saved login. Log in to read the names "
-                          "they report? The same login is tried on each.").arg(missing.size());
-        } else if (missing.size() == 1) {
-            QString name = m_names.value(missing.first());
-            intro = QString("Log in to the BMC <b>%1</b> to read the name it reports.")
-                        .arg((name.isEmpty() ? formatIPv4(missing.first())
-                                             : QString("%1 (%2)").arg(name, formatIPv4(missing.first())))
-                                 .toHtmlEscaped());
-        } else {
-            intro = QString("Log in to the <b>%1 BMCs</b> selected that have no working saved login, to "
-                            "read the names they report. The same login is tried on each.").arg(missing.size());
+        QStringList kinds;
+        QHash<QString, QList<quint32>> byKind;
+        for (quint32 address : missing) {
+            QString kind = m_redfish.value(address);
+            if (!byKind.contains(kind)) kinds << kind;
+            byKind[kind] << address;
         }
-        BmcPower::Credentials credentials;
-        bool dontAsk = false;
-        bool ok = BmcPower::askLogin(this, intro, usualUser, &credentials, &remember,
-                                     missing.size() > 1 ? QString("Remember for each of these BMCs that accepts it")
-                                                        : QString("Remember for this BMC if it accepts it"),
-                                     prompt == AskAfterScan ? &dontAsk : nullptr,
-                                     "Don't ask after scans (right-click a BMC to log in)");
-        if (prompt == AskAfterScan && dontAsk) setAsksLoginAfterScan(false);
-        if (ok) {
-            for (quint32 address : missing) {
-                // Saved only once the BMC accepts it (see below)
-                logins.append({formatIPv4(address), credentials});
+        bool stopAsking = false;
+        for (const QString &kind : kinds) {
+            const QList<quint32> group = byKind.value(kind);
+            if (stopAsking) {
+                skippedKinds << kind;
+                continue;
             }
-            missing.clear();
+            // A username to start from: one saved for another BMC of this kind
+            QString usualUser;
+            for (auto it = m_redfish.constBegin(); it != m_redfish.constEnd() && usualUser.isEmpty(); ++it) {
+                if (it.value() == kind && !m_bmcNames.value(it.key()).authFailed) {
+                    usualUser = BmcPower::savedCredentials(formatIPv4(it.key())).username;
+                }
+            }
+            QStringList ips;
+            for (quint32 address : group.mid(0, 4)) ips << formatIPv4(address);
+            if (group.size() > 4) ips << "...";
+            QString which = QString("%1 BMC%2 of type <b>%3</b> (%4)")
+                                .arg(group.size()).arg(group.size() > 1 ? "s" : "")
+                                .arg(kind.toHtmlEscaped(), ips.join(", "));
+            QString why = prompt == AskRefusedAfterScan ? QStringLiteral("whose saved login was refused")
+                        : prompt == AskAfterScan        ? QStringLiteral("with no saved login")
+                                                        : QStringLiteral("with no working saved login");
+            QString intro = (afterScan ? QString("The scan found %1 %2.") : QString("Log in to %1 %2."))
+                                .arg(which, why)
+                          + (group.size() > 1 ? " Log in to read the names they report? This login is tried "
+                                                "on these BMCs only, not on other kinds."
+                                              : " Log in to read the name it reports?");
+            BmcPower::Credentials credentials;
+            bool remember = true, dontAsk = false;
+            bool ok = BmcPower::askLogin(this, intro, usualUser, &credentials, &remember,
+                                         group.size() > 1 ? QString("Remember for each of these BMCs that accepts it")
+                                                          : QString("Remember for this BMC if it accepts it"),
+                                         afterScan ? &dontAsk : nullptr,
+                                         "Don't ask after scans (right-click a BMC to log in)");
+            if (afterScan && dontAsk) {
+                setAsksLoginAfterScan(false);
+                stopAsking = true;
+            }
+            if (!ok) {
+                skippedKinds << kind;
+                continue;
+            }
+            for (quint32 address : group) {
+                logins.append({formatIPv4(address), credentials});
+                if (remember) rememberHosts.insert(formatIPv4(address));
+                missing.removeAll(address);
+            }
         }
-    }
-    // BMCs left without a login: say how to read their names
-    QString skipped;
-    if (!missing.isEmpty()) {
-        skipped = QString(" %1 BMC(s) without a saved login were not asked: right-click > 🏷 Read name%2 "
-                          "from BMC to log in.").arg(missing.size()).arg(missing.size() > 1 ? "s" : "");
     }
     if (logins.isEmpty()) {
-        if (!skipped.isEmpty() && prompt != AskSelected) showStatus(m_statusLabel->text() + "\n" + skipped.trimmed());
+        if (afterScan || prompt == NoPrompt) showStatus(m_scanSummary + "\n" + namesSummary());
         return;
     }
 
-    QSet<QString> newLogins;
+    QHash<QString, BmcPower::Credentials> credentialsFor;
     for (const BmcNames::Login &login : logins) {
         quint32 address = 0;
         parseIPv4(login.host, &address);
         m_namesReading.insert(address);
         m_bmcNameUser.insert(address, login.credentials.username);
-        BmcPower::Credentials saved = BmcPower::savedCredentials(login.host);
-        if (saved.username != login.credentials.username || saved.password != login.credentials.password) {
-            newLogins.insert(login.host);
-        }
+        credentialsFor.insert(login.host, login.credentials);
         setRowBmc(address);
     }
-    QHash<QString, BmcPower::Credentials> credentialsFor;
-    for (const BmcNames::Login &login : logins) credentialsFor.insert(login.host, login.credentials);
 
-    // After a scan, its summary stays in front of the names part
-    QString scanSummary = prompt == AskSelected ? QString() : m_statusLabel->text();
     showStatus(QString("Asking %1 BMC(s) for their own names through %2...").arg(logins.size()).arg(m_scanFromName));
     m_nameReader = new BmcNames::Reader(via ? *via : SSHConnection(), via != nullptr, logins, this);
     connect(m_nameReader, &BmcNames::Reader::finished, this,
-            [this, newLogins, remember, credentialsFor, scanSummary, skipped](const QHash<QString, BmcNames::Names> &names, const QString &error) {
+            [this, prompt, rememberHosts, credentialsFor](const QHash<QString, BmcNames::Names> &names, const QString &error) {
         if (m_nameReader) m_nameReader->deleteLater();
-        int named = 0, refused = 0, unnamed = 0, failed = 0;
         QList<quint32> addresses = m_namesReading.values();
         m_namesReading.clear();
+        QList<quint32> refusedSaved;  // Refused a login that was saved, not one just typed
         for (quint32 address : addresses) {
             QString host = formatIPv4(address);
-            if (error.isEmpty()) {
-                BmcNames::Names n = names.value(host);
-                m_bmcNames.insert(address, n);
-                if (!n.ownName().isEmpty()) ++named;
-                else if (n.answered) ++unnamed;
-                else if (n.authFailed) ++refused;
-                else ++failed;
+            if (!error.isEmpty()) continue;
+            BmcNames::Names n = names.value(host);
+            m_bmcNames.insert(address, n);
+            if (n.answered && rememberHosts.contains(host)) {
                 // A login typed for this lookup is kept only once the BMC took it
-                if (remember && newLogins.contains(host) && n.answered) {
-                    BmcPower::saveCredentials(host, credentialsFor.value(host));
-                }
+                BmcPower::saveCredentials(host, credentialsFor.value(host));
             }
-            if (m_rows.contains(address)) setRowBmc(address);
+            BmcPower::Credentials saved = BmcPower::savedCredentials(host);
+            const BmcPower::Credentials used = credentialsFor.value(host);
+            if (n.authFailed && saved.username == used.username && saved.password == used.password
+                && !rememberHosts.contains(host)) {
+                refusedSaved << address;
+            }
+        }
+        // Names can now repeat across BMCs: refresh every row's marks
+        for (auto it = m_redfish.constBegin(); it != m_redfish.constEnd(); ++it) {
+            if (m_rows.contains(it.key())) setRowBmc(it.key());
         }
         if (!error.isEmpty()) {
-            showStatus(scanSummary.isEmpty() ? error : scanSummary + "\n" + error, true);
+            showStatus(prompt == AskSelected ? error : m_scanSummary + "\n" + error, true);
             return;
         }
-        QString summary = QString("Names reported by the BMCs themselves: %1").arg(named);
-        if (unnamed) summary += QString(", no hostname set on %1").arg(unnamed);
-        if (refused) summary += QString(", login refused by %1").arg(refused);
-        if (failed) summary += QString(", no answer from %1").arg(failed);
-        summary += ". Hover a name to see where it came from." + skipped;
-        showStatus(scanSummary.isEmpty() ? summary : scanSummary + "\n" + summary, false);
+        showStatus(prompt == AskSelected ? namesSummary() : m_scanSummary + "\n" + namesSummary(), false);
+        // After a scan, ask (once per kind) for the BMCs whose saved login was refused
+        if (prompt == AskAfterScan && !refusedSaved.isEmpty() && asksLoginAfterScan()) {
+            QTimer::singleShot(0, this, [this, refusedSaved]() { readBmcNames(refusedSaved, AskRefusedAfterScan); });
+        }
     });
     m_nameReader->start();
+}
+
+// One line on what the BMCs said about their names, for the status line
+QString HostScanTab::namesSummary() const
+{
+    int named = 0, unnamed = 0, refused = 0, failed = 0, notAsked = 0, repeated = 0;
+    for (auto it = m_redfish.constBegin(); it != m_redfish.constEnd(); ++it) {
+        if (!m_bmcNames.contains(it.key())) { ++notAsked; continue; }
+        const BmcNames::Names n = m_bmcNames.value(it.key());
+        if (!n.ownName().isEmpty()) {
+            ++named;
+            if (nameRepeats(it.key()) > 1) ++repeated;
+        }
+        else if (n.answered) ++unnamed;
+        else if (n.authFailed) ++refused;
+        else ++failed;
+    }
+    QString summary = QString("Names reported by the BMCs themselves: %1").arg(named);
+    if (repeated) summary += QString(" (%1 of them not unique ⚠)").arg(repeated);
+    if (unnamed) summary += QString(", no hostname set on %1").arg(unnamed);
+    if (refused) summary += QString(", login refused by %1").arg(refused);
+    if (failed) summary += QString(", no answer from %1").arg(failed);
+    if (notAsked) summary += QString(", not asked (no login) %1").arg(notAsked);
+    summary += ". Hover a name to see where it came from.";
+    if (refused || notAsked) summary += " Right-click BMCs > 🏷 Read names to log in.";
+    return summary;
+}
+
+// How many BMCs found report the same own name as this one (0: it has none)
+int HostScanTab::nameRepeats(quint32 address) const
+{
+    const QString own = m_bmcNames.value(address).ownName();
+    if (own.isEmpty()) return 0;
+    int count = 0;
+    for (auto it = m_bmcNames.constBegin(); it != m_bmcNames.constEnd(); ++it) {
+        if (m_redfish.contains(it.key()) && it.value().ownName().compare(own, Qt::CaseInsensitive) == 0) ++count;
+    }
+    return count;
+}
+
+// How many BMCs found report this server name
+int HostScanTab::serverNameRepeats(const QString &name) const
+{
+    int count = 0;
+    for (auto it = m_bmcNames.constBegin(); it != m_bmcNames.constEnd(); ++it) {
+        if (m_redfish.contains(it.key()) && it.value().systemNames.contains(name, Qt::CaseInsensitive)) ++count;
+    }
+    return count;
 }
 
 void HostScanTab::setScanning(bool scanning)

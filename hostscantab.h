@@ -118,7 +118,12 @@ private:
     // logins. AskSelected asks once for a login for those without one (or
     // whose login was refused); AskAfterScan does the same at the end of a
     // scan, unless that was turned off with "Don't ask after scans".
-    enum LoginPrompt { NoPrompt, AskSelected, AskAfterScan };
+    // AskRefusedAfterScan: the second round after a scan, for BMCs whose
+    // saved login was refused
+    enum LoginPrompt { NoPrompt, AskSelected, AskAfterScan, AskRefusedAfterScan };
+    QString namesSummary() const;
+    int nameRepeats(quint32 address) const;
+    int serverNameRepeats(const QString &name) const;
     void readBmcNames(const QList<quint32> &addresses, LoginPrompt prompt);
     static bool asksLoginAfterScan();
     static void setAsksLoginAfterScan(bool ask);
@@ -187,6 +192,7 @@ private:
     QHash<quint32, QString> m_bmcNameUser;       // The BMC login that read them
     QSet<quint32> m_namesReading;                // Being asked now
     QPointer<BmcNames::Reader> m_nameReader;
+    QString m_scanSummary;                       // The status line the last scan ended with
 };
 
 #endif // HOSTSCANTAB_H
